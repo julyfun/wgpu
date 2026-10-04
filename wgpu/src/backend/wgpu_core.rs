@@ -1011,6 +1011,150 @@ impl Drop for CoreAdapter {
     }
 }
 
+impl CoreDevice {
+    fn pipeline_error(&self, error: impl WebGpuError + WasmNotSendSync + 'static) -> crate::Error {
+        let error_type = error.webgpu_error_type();
+        let description = self.context.format_error(&error);
+        let source = Box::new(error);
+        if error_type == ErrorType::Validation {
+            crate::Error::Validation {
+                source,
+                description,
+            }
+        } else {
+            crate::Error::Internal {
+                source,
+                description,
+            }
+        }
+    }
+
+    fn create_render_pipeline_resource(
+        &self,
+        desc: &crate::RenderPipelineDescriptor<'_>,
+    ) -> (
+        CoreRenderPipeline,
+        Option<wgc::pipeline::CreateRenderPipelineError>,
+    ) {
+        use wgc::pipeline as pipe;
+
+        let vertex_buffers: ArrayVec<_, { wgc::MAX_VERTEX_BUFFERS }> = desc
+            .vertex
+            .buffers
+            .iter()
+            .map(|vbuf| {
+                vbuf.as_ref().map(|vbuf| pipe::VertexBufferLayout {
+                    array_stride: vbuf.array_stride,
+                    step_mode: vbuf.step_mode,
+                    attributes: Borrowed(vbuf.attributes),
+                })
+            })
+            .collect();
+
+        let vert_constants = desc
+            .vertex
+            .compilation_options
+            .constants
+            .iter()
+            .map(|&(key, value)| (String::from(key), value))
+            .collect();
+
+        let descriptor = pipe::RenderPipelineDescriptor {
+            label: desc.label.map(Borrowed),
+            layout: desc.layout.map(|layout| layout.inner.as_core().id),
+            vertex: pipe::VertexState {
+                stage: pipe::ProgrammableStageDescriptor {
+                    module: desc.vertex.module.inner.as_core().id,
+                    entry_point: desc.vertex.entry_point.map(Borrowed),
+                    constants: vert_constants,
+                    zero_initialize_workgroup_memory: desc
+                        .vertex
+                        .compilation_options
+                        .zero_initialize_workgroup_memory,
+                },
+                buffers: Borrowed(&vertex_buffers),
+            },
+            primitive: desc.primitive,
+            depth_stencil: desc.depth_stencil.clone(),
+            multisample: desc.multisample,
+            fragment: desc.fragment.as_ref().map(|frag| {
+                let frag_constants = frag
+                    .compilation_options
+                    .constants
+                    .iter()
+                    .map(|&(key, value)| (String::from(key), value))
+                    .collect();
+                pipe::FragmentState {
+                    stage: pipe::ProgrammableStageDescriptor {
+                        module: frag.module.inner.as_core().id,
+                        entry_point: frag.entry_point.map(Borrowed),
+                        constants: frag_constants,
+                        zero_initialize_workgroup_memory: frag
+                            .compilation_options
+                            .zero_initialize_workgroup_memory,
+                    },
+                    targets: Borrowed(frag.targets),
+                }
+            }),
+            multiview_mask: desc.multiview_mask,
+            cache: desc.cache.map(|cache| cache.inner.as_core().id),
+        };
+
+        let (id, error) = self
+            .context
+            .0
+            .device_create_render_pipeline(self.id, &descriptor, None);
+        let pipeline = CoreRenderPipeline {
+            context: self.context.clone(),
+            id,
+            error_sink: Arc::clone(&self.error_sink),
+        };
+        (pipeline, error)
+    }
+
+    fn create_compute_pipeline_resource(
+        &self,
+        desc: &crate::ComputePipelineDescriptor<'_>,
+    ) -> (
+        CoreComputePipeline,
+        Option<wgc::pipeline::CreateComputePipelineError>,
+    ) {
+        use wgc::pipeline as pipe;
+
+        let constants = desc
+            .compilation_options
+            .constants
+            .iter()
+            .map(|&(key, value)| (String::from(key), value))
+            .collect();
+
+        let descriptor = pipe::ComputePipelineDescriptor {
+            label: desc.label.map(Borrowed),
+            layout: desc.layout.map(|pll| pll.inner.as_core().id),
+            stage: pipe::ProgrammableStageDescriptor {
+                module: desc.module.inner.as_core().id,
+                entry_point: desc.entry_point.map(Borrowed),
+                constants,
+                zero_initialize_workgroup_memory: desc
+                    .compilation_options
+                    .zero_initialize_workgroup_memory,
+            },
+            cache: desc.cache.map(|cache| cache.inner.as_core().id),
+        };
+
+        let (id, error) = self
+            .context
+            .0
+            .device_create_compute_pipeline(self.id, &descriptor, None);
+        let pipeline = CoreComputePipeline {
+            context: self.context.clone(),
+            id,
+            error_sink: Arc::clone(&self.error_sink),
+        };
+        (pipeline, error)
+    }
+}
+
 impl dispatch::DeviceInterface for CoreDevice {
     fn features(&self) -> crate::Features {
         self.context.0.device_features(self.id)
@@ -1338,74 +1482,7 @@ impl dispatch::DeviceInterface for CoreDevice {
         &self,
         desc: &crate::RenderPipelineDescriptor<'_>,
     ) -> dispatch::DispatchRenderPipeline {
-        use wgc::pipeline as pipe;
-
-        let vertex_buffers: ArrayVec<_, { wgc::MAX_VERTEX_BUFFERS }> = desc
-            .vertex
-            .buffers
-            .iter()
-            .map(|vbuf| {
-                vbuf.as_ref().map(|vbuf| pipe::VertexBufferLayout {
-                    array_stride: vbuf.array_stride,
-                    step_mode: vbuf.step_mode,
-                    attributes: Borrowed(vbuf.attributes),
-                })
-            })
-            .collect();
-
-        let vert_constants = desc
-            .vertex
-            .compilation_options
-            .constants
-            .iter()
-            .map(|&(key, value)| (String::from(key), value))
-            .collect();
-
-        let descriptor = pipe::RenderPipelineDescriptor {
-            label: desc.label.map(Borrowed),
-            layout: desc.layout.map(|layout| layout.inner.as_core().id),
-            vertex: pipe::VertexState {
-                stage: pipe::ProgrammableStageDescriptor {
-                    module: desc.vertex.module.inner.as_core().id,
-                    entry_point: desc.vertex.entry_point.map(Borrowed),
-                    constants: vert_constants,
-                    zero_initialize_workgroup_memory: desc
-                        .vertex
-                        .compilation_options
-                        .zero_initialize_workgroup_memory,
-                },
-                buffers: Borrowed(&vertex_buffers),
-            },
-            primitive: desc.primitive,
-            depth_stencil: desc.depth_stencil.clone(),
-            multisample: desc.multisample,
-            fragment: desc.fragment.as_ref().map(|frag| {
-                let frag_constants = frag
-                    .compilation_options
-                    .constants
-                    .iter()
-                    .map(|&(key, value)| (String::from(key), value))
-                    .collect();
-                pipe::FragmentState {
-                    stage: pipe::ProgrammableStageDescriptor {
-                        module: frag.module.inner.as_core().id,
-                        entry_point: frag.entry_point.map(Borrowed),
-                        constants: frag_constants,
-                        zero_initialize_workgroup_memory: frag
-                            .compilation_options
-                            .zero_initialize_workgroup_memory,
-                    },
-                    targets: Borrowed(frag.targets),
-                }
-            }),
-            multiview_mask: desc.multiview_mask,
-            cache: desc.cache.map(|cache| cache.inner.as_core().id),
-        };
-
-        let (id, error) = self
-            .context
-            .0
-            .device_create_render_pipeline(self.id, &descriptor, None);
+        let (pipeline, error) = self.create_render_pipeline_resource(desc);
         if let Some(cause) = error {
             if let wgc::pipeline::CreateRenderPipelineError::Internal { stage, ref error } = cause {
                 log::error!("Shader translation error for stage {stage:?}: {error}");
@@ -1418,12 +1495,21 @@ impl dispatch::DeviceInterface for CoreDevice {
                 "Device::create_render_pipeline",
             );
         }
-        CoreRenderPipeline {
-            context: self.context.clone(),
-            id,
-            error_sink: Arc::clone(&self.error_sink),
-        }
-        .into()
+        pipeline.into()
+    }
+
+    fn create_render_pipeline_async(
+        &self,
+        desc: &crate::RenderPipelineDescriptor<'_>,
+    ) -> Pin<Box<dyn dispatch::CreateRenderPipelineFuture>> {
+        let (pipeline, error) = self.create_render_pipeline_resource(desc);
+        let result = match error {
+            Some(error) if error.webgpu_error_type() != ErrorType::DeviceLost => {
+                Err(self.pipeline_error(error))
+            }
+            _ => Ok(pipeline.into()),
+        };
+        Box::pin(core::future::ready(result))
     }
 
     fn create_mesh_pipeline(
@@ -1526,33 +1612,7 @@ impl dispatch::DeviceInterface for CoreDevice {
         &self,
         desc: &crate::ComputePipelineDescriptor<'_>,
     ) -> dispatch::DispatchComputePipeline {
-        use wgc::pipeline as pipe;
-
-        let constants = desc
-            .compilation_options
-            .constants
-            .iter()
-            .map(|&(key, value)| (String::from(key), value))
-            .collect();
-
-        let descriptor = pipe::ComputePipelineDescriptor {
-            label: desc.label.map(Borrowed),
-            layout: desc.layout.map(|pll| pll.inner.as_core().id),
-            stage: pipe::ProgrammableStageDescriptor {
-                module: desc.module.inner.as_core().id,
-                entry_point: desc.entry_point.map(Borrowed),
-                constants,
-                zero_initialize_workgroup_memory: desc
-                    .compilation_options
-                    .zero_initialize_workgroup_memory,
-            },
-            cache: desc.cache.map(|cache| cache.inner.as_core().id),
-        };
-
-        let (id, error) = self
-            .context
-            .0
-            .device_create_compute_pipeline(self.id, &descriptor, None);
+        let (pipeline, error) = self.create_compute_pipeline_resource(desc);
         if let Some(cause) = error {
             if let wgc::pipeline::CreateComputePipelineError::Internal(ref error) = cause {
                 log::error!(
@@ -1569,12 +1629,21 @@ impl dispatch::DeviceInterface for CoreDevice {
                 "Device::create_compute_pipeline",
             );
         }
-        CoreComputePipeline {
-            context: self.context.clone(),
-            id,
-            error_sink: Arc::clone(&self.error_sink),
-        }
-        .into()
+        pipeline.into()
+    }
+
+    fn create_compute_pipeline_async(
+        &self,
+        desc: &crate::ComputePipelineDescriptor<'_>,
+    ) -> Pin<Box<dyn dispatch::CreateComputePipelineFuture>> {
+        let (pipeline, error) = self.create_compute_pipeline_resource(desc);
+        let result = match error {
+            Some(error) if error.webgpu_error_type() != ErrorType::DeviceLost => {
+                Err(self.pipeline_error(error))
+            }
+            _ => Ok(pipeline.into()),
+        };
+        Box::pin(core::future::ready(result))
     }
 
     unsafe fn create_pipeline_cache(
